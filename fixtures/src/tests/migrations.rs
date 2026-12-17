@@ -5,6 +5,16 @@ const MIGRATION: &[u8] =
     include_bytes!("../../../target/wasm32v1-none/release/mierkhat_migration.wasm");
 
 fn setup(multi_destination: bool) -> (Fixture, Address, Address, MigrationIntent) {
+    setup_destination(multi_destination, None)
+}
+
+// `settlement_first` puts the settlement token (the intermediary every
+// conversion passes through) in the destination vault's own asset list,
+// either before or after the other deposit asset.
+fn setup_destination(
+    multi_destination: bool,
+    settlement_first: Option<bool>,
+) -> (Fixture, Address, Address, MigrationIntent) {
     let f = fixture(false, multi_destination);
     let e = &f.env;
     e.mock_all_auths();
@@ -23,10 +33,11 @@ fn setup(multi_destination: bool) -> (Fixture, Address, Address, MigrationIntent
         &f.owner,
         &2000,
     );
-    let assets = if multi_destination {
-        vec![e, f.assets.get(0).unwrap(), extra]
-    } else {
-        vec![e, f.settlement.clone()]
+    let assets = match settlement_first {
+        Some(true) => vec![e, f.settlement.clone(), extra],
+        Some(false) => vec![e, extra, f.settlement.clone()],
+        None if multi_destination => vec![e, f.assets.get(0).unwrap(), extra],
+        None => vec![e, f.settlement.clone()],
     };
     let configs = assets
         .iter()
@@ -114,10 +125,13 @@ fn setup(multi_destination: bool) -> (Fixture, Address, Address, MigrationIntent
     exit.profile_hash = MigrationClient::new(e, &guard).profile_hash();
     let draft = MigrationIntent {
         exit,
-        convert_inputs: if multi_destination {
-            vec![e, 400_000_000, 400_000_000]
-        } else {
-            vec![e, 0]
+        convert_inputs: match settlement_first {
+            // The intermediary is already held, so only the other asset
+            // is bought with it. Its own entry must stay zero.
+            Some(true) => vec![e, 0, 400_000_000],
+            Some(false) => vec![e, 400_000_000, 0],
+            None if multi_destination => vec![e, 400_000_000, 400_000_000],
+            None => vec![e, 0],
         },
         min_deposit: if multi_destination {
             vec![e, 1, 1]
@@ -337,4 +351,102 @@ fn malformed_deposit_vectors_and_wrong_recipient_roll_back() {
             .is_err());
         assert_eq!(before, f.env.to_snapshot().ledger);
     }
+}
+
+#[test]
+fn intermediary_deposit_asset_is_spent_and_refunded_once_in_either_order() {
+    // (received, destination shares, settlement deposited, other deposited,
+    //  other converted, settlement refund, other refund)
+    let mut totals = std::vec::Vec::new();
+    for settlement_first in [true, false] {
+        let (f, destination, guard, draft) = setup_destination(true, Some(settlement_first));
+        let e = &f.env;
+        let settlement_at = if settlement_first { 0 } else { 1 };
+        let other_at = 1 - settlement_at;
+        let spend = draft.convert_inputs.get(other_at).unwrap();
+        assert_eq!(draft.convert_inputs.get(settlement_at), Some(0));
+        assert!(spend > 0);
+
+        // Baseline balances, taken before any move is attempted.
+        let owner_settlement = token::Client::new(e, &f.settlement).balance(&f.owner);
+        let guard_settlement = token::Client::new(e, &f.settlement).balance(&guard);
+        let owner_destination = token::Client::new(e, &destination).balance(&f.owner);
+
+        // A rejected move first: nothing may move, and the same intent
+        // must still be usable afterwards.
+        let mut rejected = draft.clone();
+        rejected.min_destination_shares = 100_000_000_000_000;
+        auth(&f, &guard, &rejected);
+        let before = e.to_snapshot().ledger;
+        assert_eq!(
+            MigrationClient::new(e, &guard).try_execute_migration(&rejected),
+            Err(Ok(soroban_sdk::Error::from_contract_error(1012)))
+        );
+        assert_eq!(before, e.to_snapshot().ledger);
+
+        auth(&f, &guard, &draft);
+        let receipt = MigrationClient::new(e, &guard).execute_migration(&draft);
+
+        // The intermediary appears once in the tracked refund list, even
+        // though it is both the conversion currency and a deposit asset.
+        assert_eq!(
+            receipt
+                .refund_assets
+                .iter()
+                .filter(|asset| *asset == f.settlement)
+                .count(),
+            1
+        );
+        let refund_at = receipt.refund_assets.first_index_of(&f.settlement).unwrap();
+        let settlement_refund = receipt.refunds.get(refund_at).unwrap();
+        let mut other_refund = None;
+        for (i, asset) in receipt.refund_assets.iter().enumerate() {
+            if asset != f.settlement && asset != f.assets.get(0).unwrap() {
+                other_refund = receipt.refunds.get(i as u32);
+            }
+        }
+        let other_refund = other_refund.unwrap();
+        let settlement_deposited = receipt.deposited.get(settlement_at).unwrap();
+        let other_deposited = receipt.deposited.get(other_at).unwrap();
+        let other_converted = receipt.converted.get(other_at).unwrap();
+        assert_eq!(receipt.converted.get(settlement_at), Some(0));
+        assert!(settlement_deposited > 0 && settlement_refund > 0);
+
+        // Every unit of the intermediary that arrived is accounted for
+        // exactly once: bought the other asset, deposited as itself, or
+        // refunded. A double count in any leg breaks this identity.
+        assert_eq!(
+            receipt.received,
+            spend + settlement_deposited + settlement_refund
+        );
+        // The other asset likewise: what the conversion produced was
+        // either deposited or refunded, nothing more.
+        assert_eq!(other_converted, other_deposited + other_refund);
+
+        // Balances agree with the receipt, against the baseline above.
+        assert_eq!(
+            token::Client::new(e, &f.settlement).balance(&f.owner),
+            owner_settlement + settlement_refund
+        );
+        assert_eq!(
+            token::Client::new(e, &f.settlement).balance(&guard),
+            guard_settlement
+        );
+        assert_eq!(
+            token::Client::new(e, &destination).balance(&f.owner),
+            owner_destination + receipt.destination_shares
+        );
+
+        totals.push((
+            receipt.received,
+            receipt.destination_shares,
+            settlement_deposited,
+            other_deposited,
+            other_converted,
+            settlement_refund,
+            other_refund,
+        ));
+    }
+    // Ordering the intermediary first or last changes nothing.
+    assert_eq!(totals[0], totals[1]);
 }
