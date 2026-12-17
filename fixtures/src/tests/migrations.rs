@@ -338,3 +338,70 @@ fn malformed_deposit_vectors_and_wrong_recipient_roll_back() {
         assert_eq!(before, f.env.to_snapshot().ledger);
     }
 }
+
+#[test]
+fn ratio_constrained_second_asset_caps_the_deposit_exactly() {
+    // Fixture only: this runs the separate migration executable against a
+    // fresh destination vault. It says nothing about changing an existing
+    // immutable deployment in place.
+    let (f, destination, guard, mut draft) = setup(true);
+    let e = &f.env;
+    // The destination is seeded with 10_000_000_000 of each asset, so its
+    // ratio is 1:1. Converting much less settlement into the second asset
+    // makes that asset the limiting one for the proportional deposit.
+    draft.convert_inputs = vec![e, 400_000_000, 100_000_000];
+    let assets = vault::Client::new(e, &destination).get_assets();
+    let first = assets.get(0).unwrap().address;
+    let second = assets.get(1).unwrap().address;
+    assert_eq!(first, f.assets.get(0).unwrap());
+    let balance = |asset: &Address, owner: &Address| token::Client::new(e, asset).balance(owner);
+    assert_eq!(balance(&first, &destination), 10_000_000_000);
+    assert_eq!(balance(&second, &destination), 10_000_000_000);
+    assert_eq!(balance(&first, &guard), 0);
+    assert_eq!(balance(&second, &guard), 0);
+    assert_eq!(balance(&f.settlement, &guard), 0);
+    assert_eq!(balance(&first, &f.owner), 880_000_000_000);
+    assert_eq!(balance(&second, &f.owner), 890_000_000_000);
+    assert_eq!(balance(&f.settlement, &f.owner), 800_000_000_000);
+    let destination_shares_before = balance(&destination, &f.owner);
+
+    auth(&f, &guard, &draft);
+    let receipt = MigrationClient::new(e, &guard).execute_migration(&draft);
+
+    assert_eq!(receipt.withdrawn, vec![e, 1_000_000_000]);
+    assert_eq!(receipt.received, 987_158_034);
+    assert_eq!(receipt.converted, vec![e, 405_171_861, 99_600_698]);
+    // Every unit of the limiting second asset is deposited, and the first
+    // asset is deposited only up to the same amount at the 1:1 ratio.
+    assert_eq!(receipt.deposited, vec![e, 99_600_698, 99_600_698]);
+    assert_eq!(receipt.destination_shares, 99_600_698);
+    assert_eq!(
+        receipt.refund_assets,
+        vec![e, first.clone(), f.settlement.clone(), second.clone()]
+    );
+    assert_eq!(receipt.refunds, vec![e, 305_571_163, 487_158_034, 0]);
+    // Conservation of the nonlimiting asset: converted in equals deposited
+    // plus refunded, with nothing left behind in the migration contract.
+    assert_eq!(
+        receipt.converted.get(0).unwrap(),
+        receipt.deposited.get(0).unwrap() + receipt.refunds.get(0).unwrap()
+    );
+    assert_eq!(
+        receipt.converted.get(1).unwrap(),
+        receipt.deposited.get(1).unwrap()
+    );
+
+    assert_eq!(balance(&first, &destination), 10_099_600_698);
+    assert_eq!(balance(&second, &destination), 10_099_600_698);
+    assert_eq!(balance(&first, &guard), 0);
+    assert_eq!(balance(&second, &guard), 0);
+    assert_eq!(balance(&f.settlement, &guard), 0);
+    assert_eq!(balance(&destination, &guard), 0);
+    assert_eq!(balance(&first, &f.owner), 880_305_571_163);
+    assert_eq!(balance(&second, &f.owner), 890_000_000_000);
+    assert_eq!(balance(&f.settlement, &f.owner), 800_487_158_034);
+    assert_eq!(
+        balance(&destination, &f.owner),
+        destination_shares_before + receipt.destination_shares
+    );
+}
